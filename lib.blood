@@ -1,0 +1,60 @@
+namespace bloodstream
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidMetadata, NotFound, Conflict, InvalidRange, TooLarge }
+@derive(Eq)
+pub struct Media { pub id: str, pub title: str, pub mime: str, pub size: u64 }
+pub struct Item { meta: Media, bytes: Vec<u8> }
+pub struct Library { items: Vec<Item>, bytes: u64 }
+pub struct Segment { pub bytes: Vec<u8>, pub start: u64, pub end_exclusive: u64, pub total: u64 }
+pub fn create() -> Library { Library { items: Vec.with_capacity(4), bytes: 0 } }
+pub fn metadata(l: Library, id: str) -> Option<Media> {
+    for item in l.items { if item.meta.id == id { return .Some(item.meta.clone()) } }
+    .None
+}
+pub fn add(mut l: Library, id: str, title: str, mime: str, data: [u8]) -> Media fails { Error } {
+    if id.is_empty() || id.len() > 80 || title.is_empty() || title.len() > 200 { fail .InvalidMetadata }
+    // Only a fixed allowlist is returned to consumers as media types.
+    if mime != "audio/mpeg" && mime != "audio/ogg" && mime != "video/mp4" && mime != "video/webm" { fail .InvalidMetadata }
+    if metadata(l, id).is_some() { fail .Conflict }
+    if data.len() == 0 || data.len() > 16*1024*1024 - l.bytes || l.items.len() >= 256 { fail .TooLarge }
+    let m = Media { id: id.clone(), title: title.clone(), mime: mime.clone(), size: data.len() }
+    l.items.push(Item { meta: m.clone(), bytes: data.to_vec() })
+    l.bytes += data.len()
+    m
+}
+// A bounded application read window, not an HTTP Range parser.
+pub fn read(l: Library, id: str, start: u64, count: u64) -> Segment fails { Error } {
+    for item in l.items {
+        if item.meta.id != id { continue }
+        let total = item.bytes.len()
+        if start >= total || count == 0 || count > 1024*1024 { fail .InvalidRange }
+        let end = start + std.num.min(count, total-start)
+        let data: [u8] = item.bytes[start..end]
+        return Segment { bytes: data.to_vec(), start: start, end_exclusive: end, total: total }
+    }
+    fail .NotFound
+}
+test "read windows reconstruct exact original media bytes" {
+    let l = create()
+    add(mut l, "demo", "Sample", "audio/ogg", b"abcdefgh")?
+    let a = read(l, "demo", 0, 3)?
+    let b = read(l, "demo", 3, 3)?
+    let c = read(l, "demo", 6, 3)?
+    assert a.bytes == b"abc" && b.bytes == b"def" && c.bytes == b"gh"
+    assert c.end_exclusive == 8 && c.total == 8
+    assert metadata(l, "demo").is_some()
+}
+test "invalid range and missing media rejected" {
+    let l = create()
+    add(mut l, "demo", "Sample", "audio/ogg", b"abc")?
+    assert (try read(l, "demo", 3, 1)).is_err()
+    assert (try read(l, "demo", 0, 0)).is_err()
+    assert (try read(l, "demo", std.u64.MAX, 1)).is_err()
+    assert (try read(l, "other", 0, 1)).is_err()
+}
+test "metadata and duplicate guards" {
+    let l = create()
+    assert (try add(mut l, "bad", "Sample", "text/html", b"abc")).is_err()
+    add(mut l, "demo", "Sample", "video/mp4", b"abc")?
+    assert (try add(mut l, "demo", "Other", "video/mp4", b"abc")).is_err()
+}
